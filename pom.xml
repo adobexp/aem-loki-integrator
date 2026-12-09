@@ -15,12 +15,16 @@
 
     <name>AEM Loki Integrator - Reactor</name>
     <description>
-        OSGi bundle and content package that forward every AEM log event to a
-        Grafana Loki push endpoint. From 2.x onwards the forwarder is built
-        entirely on the standard OSGi Log Reader Service and java.net.http -
-        no Logback, no SLF4J SPI, no third-party appender. Every runtime
-        setting (URL, credentials, labels, batching, per-logger levels) is
-        driven by a single OSGi configuration.
+        OSGi bundle and content package that ship application logs from AEM as
+        a Cloud Service to a Grafana Loki push endpoint. Application code logs
+        through a drop-in SLF4J-compatible facade (com.adobexp.log.Logger);
+        every call still reaches SLF4J/Logback (aemerror.log) and is also
+        batched and pushed to Loki over java.net.http, with per-request MDC
+        context (user, session, request id). No Logback appender, no SLF4J SPI
+        and no third-party library. All runtime settings (URL, Basic auth,
+        extra request headers, labels, message pattern, batching, logger
+        filter) come from OSGi configuration and support Cloud Manager
+        variables and secrets.
     </description>
 
     <modules>

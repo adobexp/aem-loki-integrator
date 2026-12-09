@@ -7,14 +7,9 @@ import java.util.Objects;
 
 /**
  * Expands label templates and environment references into their
- * runtime values. Two flavours are offered:
- * <ul>
- *   <li>{@link #expand(String, QueuedEvent)} - used for label templates;
- *       supports both {@code %xxx} conversion words and {@code ${...}}
- *       environment references.</li>
- *   <li>{@link #expandEnvRefs(String)} - used for file-system paths in
- *       {@link LogDirectoryProbe}; handles only {@code ${...}}.</li>
- * </ul>
+ * runtime values via {@link #expand(String, QueuedEvent)}, used for label
+ * templates; supports both {@code %xxx} conversion words and
+ * {@code ${...}} environment references.
  *
  * <p>The {@code messagePattern} used by the Loki push body takes a
  * different, token-list path via {@link MessageToken#parse(String)}
@@ -114,34 +109,6 @@ final class PatternExpander {
             default:
                 return argText == null ? "%" + name : "%" + name + "{" + argText + "}";
         }
-    }
-
-    /**
-     * Expands only {@code ${...}} environment references. Used to
-     * substitute environment variables into file system paths before
-     * the tailer tries to open them.
-     */
-    static String expandEnvRefs(String template) {
-        if (template == null || template.indexOf("${") < 0) {
-            return template;
-        }
-        final int len = template.length();
-        final StringBuilder sb = new StringBuilder(len + 16);
-        int i = 0;
-        while (i < len) {
-            final char c = template.charAt(i);
-            if (c == '$' && i + 1 < len && template.charAt(i + 1) == '{') {
-                final int close = template.indexOf('}', i + 2);
-                if (close > 0) {
-                    sb.append(expandEnvRef(template.substring(i + 2, close)));
-                    i = close + 1;
-                    continue;
-                }
-            }
-            sb.append(c);
-            i++;
-        }
-        return sb.toString();
     }
 
     private static String expandEnvRef(String expr) {

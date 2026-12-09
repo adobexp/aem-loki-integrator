@@ -1,11 +1,15 @@
 {
-  "url": "https://loki.example.com/loki/api/v1/push",
-  "username": "",
-  "password": "",
+  "url": "$[env:AEM_LOKI_URL]",
+  "username": "$[env:AEM_LOKI_USERNAME]",
+  "password": "$[secret:AEM_LOKI_PASSWORD]",
+
+  "headers": [
+    "X-Loki-Gateway-Key: $[secret:AEM_LOKI_GATEWAY_KEY]"
+  ],
 
   "labels": [
     "app=ADOBEXP-AEM",
-    "environment=LOCAL",
+    "environment=$[env:AEM_LOKI_ENV;default=LOCAL]",
     "tier=Author",
     "host=${HOSTNAME}",
     "level=%level"
@@ -19,14 +23,8 @@
   "messagePattern": "*%level* [%thread] [%X{userID}|%X{sessionID}|%X{requestID}] %logger{100} | %msg%n%ex",
 
   "facadeEnabled:Boolean": true,
-  "tailerEnabled:Boolean": false,
 
   "loggers": [
     "com.adobexp:DEBUG"
-  ],
-
-  "logFiles": [
-    "error.log"
-  ],
-  "tailIntervalMs:Integer": 500
+  ]
 }

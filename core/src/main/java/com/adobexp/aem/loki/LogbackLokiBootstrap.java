@@ -8,8 +8,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -41,26 +39,23 @@ import org.slf4j.MDC;
 /**
  * Forwards AEM / Sling / Felix log events to a Grafana Loki push endpoint.
  *
- * <p>Starting with version 3.x the forwarder has two independent event
- * sources, both feeding the same batching and HTTP push pipeline:
- * <ol>
- *   <li><b>Facade</b> ({@code facadeEnabled}, default {@code true}) -
- *       consumer bundles call {@link com.adobexp.log.Logger} instead of
- *       {@link org.slf4j.Logger}. Every call is delegated to SLF4J (so
- *       Logback keeps writing {@code aemerror.log}) and tee'd to Loki
- *       with structured args intact. Zero file I/O, no regex parse,
- *       captures only code that uses the facade.</li>
- *   <li><b>File tailer</b> ({@code tailerEnabled}, default {@code false}) -
- *       follows the on-disk AEM log files (by default {@code error.log}
- *       under {@code $SLING_HOME/logs} or the AEMaaCS equivalent),
- *       parses each entry with the standard AEM layout, and enqueues it
- *       on the same push queue. Useful as a fallback to capture
- *       third-party bundle logs ({@code com.adobe.*}, {@code com.day.*},
- *       {@code org.apache.sling.*} etc.) that do not call through the
- *       facade.</li>
- * </ol>
+ * <p>Events enter the batching and HTTP push pipeline through the
+ * <b>facade</b> ({@code facadeEnabled}, default {@code true}): consumer
+ * bundles call {@link com.adobexp.log.Logger} instead of
+ * {@link org.slf4j.Logger}. Every call is delegated to SLF4J (so Logback
+ * keeps writing {@code aemerror.log}) and tee'd to Loki with structured
+ * args and the MDC snapshot intact. Zero file I/O, no regex parse;
+ * captures only code that uses the facade. Setting {@code facadeEnabled}
+ * to {@code false} is therefore a kill switch: the component activates
+ * without starting any thread, queue or HTTP client.
  *
- * <p>The bundle relies only on {@code java.nio.file}, {@code java.net.http}
+ * <p>The on-disk file tailer ({@code tailerEnabled}, {@code logFiles},
+ * {@code tailIntervalMs}) that existed up to 3.2.x has been removed: on
+ * AEMaaCS the pod's log files are neither reliably reachable nor in the
+ * classic line format, so it never delivered events there. Stale values
+ * for those properties in existing configurations are simply ignored.
+ *
+ * <p>The bundle relies only on {@code java.net.http}
  * and the OSGi DS annotations; it has zero compile-time or runtime
  * dependency on Logback, SLF4J internals, {@code org.slf4j.spi}, or any
  * third-party logging library, which keeps AEMaaCS Code Quality rule
@@ -69,9 +64,8 @@ import org.slf4j.MDC;
  * <p>The class name (and therefore the OSGi PID) is kept unchanged from
  * the 1.x and 2.x releases so existing
  * {@code com.adobexp.aem.loki.LogbackLokiBootstrap.cfg.json}
- * configurations continue to apply; the new {@code facadeEnabled} and
- * {@code tailerEnabled} flags are optional and default to sensible
- * values for a fresh install.
+ * configurations continue to apply; the {@code facadeEnabled} flag is
+ * optional and defaults to a sensible value for a fresh install.
  *
  * <p><b>Independent filtering (since 3.2.0).</b> What reaches Loki is
  * driven exclusively by the {@code loggers} OSGi property on this
@@ -92,11 +86,9 @@ import org.slf4j.MDC;
  * <ul>
  *   <li>{@link Level}, {@link ParsedEntry}, {@link QueuedEvent} -
  *       event data holders</li>
- *   <li>{@link LoggerFilter}, {@link LabelSpec},
+ *   <li>{@link LoggerFilter}, {@link LabelSpec}, {@link RequestHeader},
  *       {@link MessageToken}, {@link PatternExpander} -
  *       configuration parsers and pattern expansion</li>
- *   <li>{@link LogFileTailer}, {@link LogDirectoryProbe} - on-disk
- *       tailer and path discovery</li>
  *   <li>{@link LokiStream}, {@link LokiJson} - push body grouping and
  *       JSON/gzip serialisation</li>
  *   <li>{@link DaemonThreadFactory} - scheduler thread naming</li>
@@ -125,14 +117,13 @@ public class LogbackLokiBootstrap {
     private volatile BlockingQueue<QueuedEvent> queue;
     private volatile ScheduledExecutorService scheduler;
     private volatile ScheduledFuture<?> flushTask;
-    private volatile ScheduledFuture<?> tailTask;
     private volatile HttpClient httpClient;
     private volatile URI pushUri;
     private volatile String authHeader;
+    private volatile List<RequestHeader> extraHeaders = Collections.emptyList();
     private volatile List<LoggerFilter> loggerFilters = Collections.emptyList();
     private volatile List<LabelSpec> labelSpecs = Collections.emptyList();
     private volatile List<MessageToken> messageTokens = Collections.emptyList();
-    private volatile List<LogFileTailer> tailers = Collections.emptyList();
     private volatile com.adobexp.log.FacadeSink facadeSink;
 
     private final AtomicLong droppedCount = new AtomicLong();
@@ -152,6 +143,12 @@ public class LogbackLokiBootstrap {
     @Modified
     protected void activate(Config cfg) {
         shutdown();
+        if (!cfg.facadeEnabled()) {
+            // The facade is the only event source, so with it disabled there
+            // is nothing to forward: start no scheduler, queue or HTTP client.
+            LOG.info("Loki forwarder: facade disabled - Loki forwarding is off.");
+            return;
+        }
         final String url = trimToEmpty(cfg.url());
         if (url.isEmpty()) {
             LOG.warn("Loki push URL is empty - forwarder will stay dormant.");
@@ -178,6 +175,7 @@ public class LogbackLokiBootstrap {
         this.messageTokens = MessageToken.parse(
                 firstNonBlank(cfg.messagePattern(), DEFAULT_MESSAGE_PATTERN));
         this.authHeader = buildAuthHeader(cfg.username(), cfg.password());
+        this.extraHeaders = RequestHeader.parse(cfg.headers(), this.authHeader != null);
 
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(CONNECT_TIMEOUT)
@@ -186,67 +184,21 @@ public class LogbackLokiBootstrap {
         final int capacity = Math.max(cfg.batchMaxItems() * 4, MIN_QUEUE_CAPACITY);
         this.queue = new ArrayBlockingQueue<>(capacity);
 
-        final int threadPoolSize = cfg.tailerEnabled() ? 2 : 1;
         this.scheduler = Executors.newScheduledThreadPool(
-                threadPoolSize, new DaemonThreadFactory("aem-loki-forwarder"));
+                1, new DaemonThreadFactory("aem-loki-forwarder"));
 
         final long flushMs = Math.max(cfg.batchTimeoutMs(), 250L);
         this.flushTask = this.scheduler.scheduleAtFixedRate(
                 this::flushSafe, flushMs, flushMs, TimeUnit.MILLISECONDS);
 
-        // --------- Tailer (opt-in) ---------------------------------------
-        final List<Path> resolved;
-        final long tailMs;
-        if (cfg.tailerEnabled()) {
-            resolved = LogDirectoryProbe.resolveLogFiles(cfg.logFiles());
-            final List<LogFileTailer> ts = new ArrayList<>(resolved.size());
-            final List<Path> existing = new ArrayList<>();
-            final List<Path> missing = new ArrayList<>();
-            for (Path p : resolved) {
-                ts.add(new LogFileTailer(p));
-                if (Files.isRegularFile(p)) {
-                    existing.add(p);
-                } else {
-                    missing.add(p);
-                }
-            }
-            this.tailers = ts;
-            if (!missing.isEmpty()) {
-                LOG.warn("Loki forwarder: {} configured log file(s) do not exist yet - "
-                                + "the tailer will pick them up once they appear: {}",
-                        missing.size(), missing);
-            }
-            if (existing.isEmpty()) {
-                LOG.warn("Loki forwarder: none of the configured log files exist right now - "
-                        + "check 'logFiles' against the actual AEM log directory.");
-                LogDirectoryProbe.reportLogDirInventory();
-            } else if (cfg.verbose()) {
-                LogDirectoryProbe.reportLogDirInventory();
-            }
-            tailMs = Math.max(cfg.tailIntervalMs(), 100L);
-            this.tailTask = this.scheduler.scheduleAtFixedRate(
-                    this::tailSafe, tailMs, tailMs, TimeUnit.MILLISECONDS);
-        } else {
-            resolved = Collections.emptyList();
-            this.tailers = Collections.emptyList();
-            this.tailTask = null;
-            tailMs = 0L;
-        }
+        this.facadeSink = new BootstrapFacadeSink();
+        com.adobexp.log.LoggerFactory.setSink(this.facadeSink);
 
-        // --------- Facade sink (opt-out) ---------------------------------
-        if (cfg.facadeEnabled()) {
-            this.facadeSink = new BootstrapFacadeSink();
-            com.adobexp.log.LoggerFactory.setSink(this.facadeSink);
-        } else {
-            this.facadeSink = null;
-        }
-
-        LOG.info("Loki forwarder started (url={}, facadeEnabled={}, tailerEnabled={}, "
-                        + "logFiles={}, batchMaxItems={}, batchTimeoutMs={}, tailIntervalMs={}, "
-                        + "queueCapacity={}, loggers={}, labels={}, verbose={})",
-                url, cfg.facadeEnabled(), cfg.tailerEnabled(), resolved,
-                cfg.batchMaxItems(), cfg.batchTimeoutMs(), tailMs, capacity,
-                this.loggerFilters, this.labelSpecs.size(), cfg.verbose());
+        // Header names only - values are frequently secrets.
+        LOG.info("Loki forwarder started (url={}, batchMaxItems={}, batchTimeoutMs={}, "
+                        + "queueCapacity={}, loggers={}, labels={}, extraHeaders={}, verbose={})",
+                url, cfg.batchMaxItems(), cfg.batchTimeoutMs(), capacity,
+                this.loggerFilters, this.labelSpecs.size(), this.extraHeaders, cfg.verbose());
     }
 
     @Deactivate
@@ -271,32 +223,21 @@ public class LogbackLokiBootstrap {
         if (flush != null) {
             flush.cancel(false);
         }
-        final ScheduledFuture<?> tail = this.tailTask;
-        this.tailTask = null;
-        if (tail != null) {
-            tail.cancel(false);
-        }
         final ScheduledExecutorService exec = this.scheduler;
         this.scheduler = null;
         if (exec != null) {
             try {
-                if (tail != null) {
-                    exec.submit(this::tailSafe).get(2, TimeUnit.SECONDS);
-                }
                 exec.submit(this::flushSafe).get(5, TimeUnit.SECONDS);
             } catch (Exception ignored) {
                 // best-effort drain
             }
             exec.shutdownNow();
         }
-        for (LogFileTailer t : this.tailers) {
-            t.close();
-        }
-        this.tailers = Collections.emptyList();
         this.queue = null;
         this.httpClient = null;
         this.pushUri = null;
         this.authHeader = null;
+        this.extraHeaders = Collections.emptyList();
         this.config = null;
     }
 
@@ -304,34 +245,9 @@ public class LogbackLokiBootstrap {
     //  Event ingestion
     // ======================================================================
 
-    private void tailSafe() {
-        try {
-            final Config cfg = this.config;
-            if (cfg == null) {
-                return;
-            }
-            final boolean verbose = cfg.verbose();
-            for (LogFileTailer t : this.tailers) {
-                try {
-                    t.tick(this::ingestLine, verbose);
-                } catch (Throwable th) {
-                    if (verbose) {
-                        LOG.warn("Log tailer error on {}: {}", t.path, th.toString());
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            // never let the scheduler task die
-            final Config cfg = this.config;
-            if (cfg != null && cfg.verbose()) {
-                LOG.warn("Log tailer failed", t);
-            }
-        }
-    }
-
     /**
      * {@link com.adobexp.log.FacadeSink} implementation that routes facade
-     * events into the same batching/push pipeline used by the tailer.
+     * events into the batching/push pipeline.
      * Runs on the caller's thread (the bundle that invoked
      * {@code LOG.info(...)}), so it must be non-blocking. The heavy
      * lifting - HTTP push, gzip, JSON assembly - happens asynchronously
@@ -430,9 +346,9 @@ public class LogbackLokiBootstrap {
 
     /**
      * Accepts a single parsed log entry and, if it matches the configured
-     * filters, enqueues it for the next Loki push. Invoked from the tailer
-     * thread and (via {@link BootstrapFacadeSink}) from application threads
-     * that called the facade.
+     * filters, enqueues it for the next Loki push. Invoked (via
+     * {@link BootstrapFacadeSink}) from application threads that called
+     * the facade.
      */
     private void ingestLine(ParsedEntry entry) {
         final Config cfg = this.config;
@@ -552,6 +468,9 @@ public class LogbackLokiBootstrap {
         if (gz) {
             req.header("Content-Encoding", "gzip");
         }
+        for (RequestHeader h : this.extraHeaders) {
+            req.header(h.name, h.value);
+        }
         if (this.authHeader != null) {
             req.header("Authorization", this.authHeader);
         }
@@ -656,9 +575,9 @@ public class LogbackLokiBootstrap {
 
     @ObjectClassDefinition(
             name = "AEM | Loki Integrator - Logback bootstrap",
-            description = "Forwards AEM / Sling / Felix log events to a Grafana Loki "
-                    + "push endpoint by tailing the on-disk error.log produced by "
-                    + "Sling Commons Log. All settings are read from this configuration.")
+            description = "Forwards log events emitted through the com.adobexp.log "
+                    + "facade to a Grafana Loki push endpoint. All settings are read "
+                    + "from this configuration.")
     public @interface Config {
 
         @AttributeDefinition(
@@ -677,6 +596,18 @@ public class LogbackLokiBootstrap {
                 description = "Password for Loki basic auth. Leave empty to disable authentication.",
                 type = AttributeType.PASSWORD)
         String password() default "";
+
+        @AttributeDefinition(
+                name = "Extra request headers",
+                description = "Additional HTTP headers sent with every Loki push. One 'Name: Value' "
+                        + "(or 'Name=Value') per entry, e.g. 'X-Loki-Gateway-Key: "
+                        + "$[secret:AEM_LOKI_GATEWAY_KEY]' for a load balancer listener rule, or "
+                        + "'X-Scope-OrgID: tenant1' for multi-tenant Loki. Content-Type, "
+                        + "Content-Encoding and JDK-restricted headers (Host, Content-Length, ...) "
+                        + "are rejected; Authorization is allowed only when username and password "
+                        + "are empty. Values are never logged.",
+                cardinality = Integer.MAX_VALUE)
+        String[] headers() default {};
 
         @AttributeDefinition(
                 name = "Labels",
@@ -734,36 +665,10 @@ public class LogbackLokiBootstrap {
                 name = "Facade: enabled",
                 description = "When true (default), classes that use com.adobexp.log.Logger / "
                         + "com.adobexp.log.LoggerFactory have their events tee'd to Loki in "
-                        + "addition to the normal SLF4J/Logback path. This is the preferred "
-                        + "source for first-party code logs because it ships structured "
-                        + "arguments with zero file I/O.")
+                        + "addition to the normal SLF4J/Logback path. The facade is the only "
+                        + "event source, so false acts as a kill switch: Loki forwarding is "
+                        + "off and the forwarder starts no thread or HTTP client. Facade calls "
+                        + "still reach SLF4J/Logback as usual.")
         boolean facadeEnabled() default true;
-
-        @AttributeDefinition(
-                name = "Tailer: enabled",
-                description = "When true, the forwarder also tails the on-disk AEM error.log "
-                        + "and forwards matching lines to Loki. Use this to capture logs from "
-                        + "third-party bundles (com.adobe.*, com.day.*, org.apache.sling.*, "
-                        + "org.apache.jackrabbit.*, io.wcm.* etc.) that do not call through "
-                        + "the facade. Disabled by default; first-party code should rely on "
-                        + "the facade, which is more efficient and works on every AEMaaCS "
-                        + "pod regardless of where logs end up on disk.")
-        boolean tailerEnabled() default false;
-
-        @AttributeDefinition(
-                name = "Log files",
-                description = "On-disk log files to tail. Only used when 'tailerEnabled' is "
-                        + "true. Entries can be absolute paths or paths relative to "
-                        + "$SLING_HOME/logs. Supports ${HOSTNAME} and ${env:NAME;default=X} "
-                        + "substitutions. On AEMaaCS the default 'error.log' resolves to the "
-                        + "standard Sling error log of the running author/publish instance.",
-                cardinality = Integer.MAX_VALUE)
-        String[] logFiles() default {"error.log"};
-
-        @AttributeDefinition(
-                name = "Tail polling interval (ms)",
-                description = "How often the log files are polled for new data. 500ms is a good "
-                        + "default; lower values shorten Loki ingestion latency at the cost of more I/O.")
-        int tailIntervalMs() default 500;
     }
 }
