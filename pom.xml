@@ -60,6 +60,12 @@
 
         <maven-release-plugin>3.0.1</maven-release-plugin>
         <maven-scm-plugin>2.0.1</maven-scm-plugin>
+
+        <!-- Overrides the 0.7.0 pinned in central-maven-parent 1.0.3. Versions before 0.11.0
+             fail on the "warnings" field the Central Portal API now returns. 0.12.0 defaults:
+             waitUntil=VALIDATED (the build succeeds once Central has validated the upload)
+             and autoPublish=false (publishing stays a manual step in the Central Portal). -->
+        <central-publishing-maven-plugin>0.12.0</central-publishing-maven-plugin>
     </properties>
 
     <scm>
